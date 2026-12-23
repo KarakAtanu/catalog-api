@@ -1,0 +1,147 @@
+name: CI - Build, Test & Push to ACR
+
+on:
+  # Runs when code is merged (pushed) into main
+  push:
+    branches: [main]
+  # Manual run, where APP_ENV is chosen at trigger time
+  workflow_dispatch:
+    inputs:
+      APP_ENV:
+        description: "Target application environment"
+        required: true
+        default: dev
+        type: choice
+        options: [dev, test, staging, prod]
+
+permissions:
+  contents: read
+  id-token: write # OIDC login to Azure
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Manual trigger input wins; on merge to main, fall back to the repo variable, then 'dev'
+  APP_ENV: ${{ inputs.APP_ENV || vars.APP_ENV || 'dev' }}
+  ACR_NAME: ${{ vars.ACR_NAME }}                 # e.g. mycatalogacr (without .azurecr.io)
+  IMAGE_NAME: catalog-api
+  LOCAL_IMAGE: catalog-api:ci-${{ github.sha }}
+  SMOKE_PORT: 8080
+
+jobs:
+  build-test-push:
+    name: Build, test and push (${{ inputs.APP_ENV || vars.APP_ENV || 'dev' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate configuration
+        run: |
+          if [ -z "$ACR_NAME" ]; then
+            echo "::error::Repository variable ACR_NAME is not set."
+            exit 1
+          fi
+          echo "APP_ENV=$APP_ENV"
+          echo "IMAGE_TAG=${APP_ENV}-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      # 1. Build
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          load: true          # keep the image locally so it can be tested before pushing
+          push: false
+          tags: ${{ env.LOCAL_IMAGE }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            app.environment=${{ env.APP_ENV }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # 2. Unit tests (run inside the built image, so the exact artifact is tested)
+      - name: Run unit tests
+        run: |
+          docker run --rm \
+            -e APP_ENV="$APP_ENV" \
+            -v "$PWD/tests:/app/tests:ro" \
+            "$LOCAL_IMAGE" \
+            python -m unittest discover -s tests -v
+
+      # 3. Smoke tests against the running container
+      - name: Start container
+        run: |
+          docker run -d --name catalog-api-smoke \
+            -e APP_ENV="$APP_ENV" \
+            -p "$SMOKE_PORT:8080" \
+            "$LOCAL_IMAGE"
+
+      - name: Run smoke tests
+        run: |
+          BASE_URL="http://localhost:$SMOKE_PORT"
+
+          echo "Waiting for the API to become healthy..."
+          for i in $(seq 1 30); do
+            if curl -fsS "$BASE_URL/health" > /dev/null; then
+              echo "API is up after $i attempt(s)."
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "::error::API did not become healthy in time."
+              exit 1
+            fi
+            sleep 2
+          done
+
+          echo "Checking /health"
+          curl -fsS "$BASE_URL/health" | tee /tmp/health.json; echo
+          jq -e '.status == "healthy"' /tmp/health.json > /dev/null
+
+          echo "Checking /api/products"
+          curl -fsS "$BASE_URL/api/products" | tee /tmp/products.json; echo
+          jq -e '.products | type == "array"' /tmp/products.json > /dev/null
+
+          echo "Smoke tests passed."
+
+      - name: Container logs (on failure)
+        if: failure()
+        run: docker logs catalog-api-smoke || true
+
+      - name: Stop container
+        if: always()
+        run: docker rm -f catalog-api-smoke || true
+
+      # 4. Push to ACR (only reached if every step above succeeded)
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Log in to ACR
+        run: az acr login --name "$ACR_NAME"
+
+      - name: Tag and push image
+        run: |
+          REGISTRY="${ACR_NAME}.azurecr.io"
+          for tag in "$IMAGE_TAG" "${APP_ENV}-latest"; do
+            docker tag "$LOCAL_IMAGE" "$REGISTRY/$IMAGE_NAME:$tag"
+            docker push "$REGISTRY/$IMAGE_NAME:$tag"
+          done
+
+          {
+            echo "### Image pushed to ACR"
+            echo "- Environment: \`$APP_ENV\`"
+            echo "- \`$REGISTRY/$IMAGE_NAME:$IMAGE_TAG\`"
+            echo "- \`$REGISTRY/$IMAGE_NAME:${APP_ENV}-latest\`"
+          } >> "$GITHUB_STEP_SUMMARY"

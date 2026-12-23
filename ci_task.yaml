@@ -14,7 +14,7 @@ steps:
     detach: true
     when: ["build"]
   - id: smoke
-    cmd: curl -f http://api:8000/health
+    cmd: curl -f http://api:8080/health
     retries: 5
     retryDelay: 3
     when: ["api"]
