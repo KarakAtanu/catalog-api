@@ -1,0 +1,23 @@
+version: v1.1.0
+stepTimeout: 900
+env:
+  - APP_ENV={{.Values.APP_ENV}}
+
+steps:
+  - id: build
+    build: -t $Registry/dev/catalog-api:$ID .
+  - id: tests
+    cmd: $Registry/dev/catalog-api:$ID python -m pytest -q
+    when: ["build"]
+  - id: api
+    cmd: $Registry/dev/catalog-api:$ID
+    detach: true
+    when: ["build"]
+  - id: smoke
+    cmd: curl -f http://api:8000/health
+    retries: 5
+    retryDelay: 3
+    when: ["api"]
+  - id: push
+    push: ["$Registry/dev/catalog-api:$ID"]
+    when: ["tests", "smoke"]
